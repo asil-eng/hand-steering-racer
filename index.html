@@ -1,0 +1,590 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Hand Steering – Magny-Cours</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#000;font-family:system-ui,-apple-system,sans-serif;color:#fff}
+  canvas#gl{display:block}
+  #cam{position:fixed;right:16px;bottom:16px;width:280px;border-radius:10px;overflow:hidden;border:2px solid rgba(255,255,255,.25);background:#111}
+  #cam video,#cam canvas{width:100%;display:block;transform:scaleX(-1)}
+  #cam canvas{position:absolute;inset:0;height:100%}
+  #hud{position:fixed;left:20px;bottom:16px;display:flex;align-items:flex-end;gap:22px;pointer-events:none}
+  #speed{font-size:64px;font-weight:800;line-height:1;font-variant-numeric:tabular-nums;text-shadow:0 2px 8px #000}
+  #gear{font-size:44px;font-weight:800;line-height:1;padding:6px 14px;border-radius:10px;background:rgba(0,0,0,.5);color:#3ddc84}
+  #gear.r{color:#fff;background:#d33}
+  #speed small{font-size:18px;font-weight:600;opacity:.8;margin-left:6px}
+  #wheel{width:150px;height:150px}
+  .bar{width:14px;height:120px;background:rgba(255,255,255,.15);border-radius:7px;position:relative;overflow:hidden}
+  .bar i{position:absolute;left:0;right:0;bottom:0;height:0}
+  #gas i{background:#3ddc84}#brk i{background:#ff4d4d}
+  #info{position:fixed;left:20px;top:16px;font-size:14px;line-height:1.5;text-shadow:0 1px 4px #000;max-width:420px}
+  #info b{color:#ffd54a}
+  #laps{position:fixed;right:20px;top:16px;text-align:right;font-variant-numeric:tabular-nums;text-shadow:0 1px 4px #000}
+  #laps .t{font-size:32px;font-weight:700}
+  #status{position:fixed;left:50%;top:16px;transform:translateX(-50%);background:rgba(0,0,0,.55);padding:6px 14px;border-radius:20px;font-size:14px}
+  #loader{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#0b0e14;z-index:10;gap:14px}
+  #loader .p{width:320px;height:8px;background:#222;border-radius:4px;overflow:hidden}
+  #loader .p i{display:block;height:100%;width:0;background:#ffd54a;transition:width .2s}
+  #startBtn{display:none;font-size:18px;padding:12px 28px;border:0;border-radius:10px;background:#ffd54a;color:#000;font-weight:700;cursor:pointer}
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
+  "three-mesh-bvh": "https://cdn.jsdelivr.net/npm/three-mesh-bvh@0.8.3/build/index.module.js"
+}}
+</script>
+</head>
+<body>
+<canvas id="gl"></canvas>
+
+<div id="loader">
+  <div style="font-size:22px;font-weight:700">Hand Steering · Magny-Cours</div>
+  <div id="loadTxt">Loading…</div>
+  <div class="p"><i id="loadBar"></i></div>
+  <button id="startBtn">Start camera &amp; drive</button>
+</div>
+
+<div id="info">
+  <b>Hold an imaginary steering wheel</b> with both hands in front of the camera and turn it.<br>
+  ✊ Make fists (grip the wheel) = <b>accelerate</b> · 🖐 Open hands = <b>brake</b><br>
+  ✌️ Show a V-sign (peace sign) when stopped = switch <b>Drive ⇄ Reverse</b><br>
+  Keys: X switch D/R · M mute · ↑/W gas · ↓/S brake/reverse · ←/→ steer · C camera · R reset · G auto-gas
+</div>
+<div id="status">Waiting for hands…</div>
+<div id="laps"><div class="t" id="lapNow">0:00.000</div><div id="lapBest">Best —</div></div>
+
+<div id="hud">
+  <div class="bar" id="brk"><i></i></div>
+  <div class="bar" id="gas"><i></i></div>
+  <canvas id="wheel" width="300" height="300"></canvas>
+  <div id="gear">D</div>
+  <div id="speed">0<small>km/h</small></div>
+</div>
+
+<div id="cam"><video id="video" playsinline muted></video><canvas id="overlay"></canvas></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { computeBoundsTree, disposeBoundsTree, acceleratedRaycast } from 'three-mesh-bvh';
+import { GestureRecognizer, FilesetResolver } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs';
+
+THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
+THREE.BufferGeometry.prototype.disposeBoundsTree = disposeBoundsTree;
+THREE.Mesh.prototype.raycast = acceleratedRaycast;
+
+const CAR_URL   = '1989-audi-90-quattro-imsa-gto/source/audi90_gto.glb';
+const TRACK_URL = 'circuit-de-nevers-magny-cours-2019-layout/source/magny%20cours.glb';
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('gl'), antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x9cc8ef);
+scene.fog = new THREE.Fog(0x9cc8ef, 400, 2200);
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.add(new THREE.HemisphereLight(0xdfefff, 0x55603a, 1.2));
+const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+sun.position.set(300, 600, 200); scene.add(sun);
+
+const camera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, 0.05, 6000);
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ---------- loading ----------
+const loadBar = document.getElementById('loadBar'), loadTxt = document.getElementById('loadTxt');
+const progress = { car: 0, track: 0 };
+function showProgress() {
+  const p = (progress.car * 0.15 + progress.track * 0.85) * 100;
+  loadBar.style.width = p.toFixed(0) + '%';
+  loadTxt.textContent = `Loading car & track… ${p.toFixed(0)}%`;
+}
+const loader = new GLTFLoader();
+const load = (url, key) => new Promise((res, rej) => loader.load(url, res, e => {
+  if (e.total) { progress[key] = e.loaded / e.total; showProgress(); }
+}, rej));
+
+const [carGltf, trackGltf] = await Promise.all([load(CAR_URL, 'car'), load(TRACK_URL, 'track')]);
+loadTxt.textContent = 'Preparing track collision…';
+await new Promise(r => setTimeout(r, 30));
+
+// ---------- track ----------
+const track = trackGltf.scene;
+scene.add(track);
+track.updateMatrixWorld(true);
+
+const GROUND_KEYS = ['ROAD', 'RMBL', 'STRP_', 'DECALPITGRID', 'ASTROTURF', 'GRASS_TERRAIN', 'GRVL', 'GRASS_TRACKVERGES', 'GRASSPARK', 'SANDA', 'GRASS_MC'];
+const WALL_KEYS   = ['TYREWALL', 'GRDL', 'WALL', 'CONC', 'FENCE', 'BRDGRAIL', 'GATESOL', 'GREENGATE', 'BLOCK.', 'REDRAIL'];
+const ROAD_KEYS   = ['ROAD', 'RMBL', 'STRP_', 'DECALPITGRID'];
+const groundMeshes = [], wallMeshes = [];
+track.traverse(o => {
+  if (!o.isMesh) return;
+  const n = (o.material && o.material.name || '').toUpperCase();
+  if (GROUND_KEYS.some(k => n.includes(k))) { o.geometry.computeBoundsTree(); groundMeshes.push(o); }
+  else if (WALL_KEYS.some(k => n.includes(k))) { o.geometry.computeBoundsTree(); wallMeshes.push(o); }
+  if (o.material && o.material.transparent) o.material.depthWrite = false;
+});
+const isRoad = m => ROAD_KEYS.some(k => (m.material.name || '').toUpperCase().includes(k));
+
+// Start/finish straight (found from the track's road geometry, in the track's local coordinates)
+const trackNode = track.getObjectByName('magny_cours') || track;
+const START_LOCAL = new THREE.Vector3(-17.56, 320.28, 7.56);
+const START_DIR_LOCAL = new THREE.Vector3(0.518, 0.855, 0);
+const startPos = START_LOCAL.clone().applyMatrix4(trackNode.matrixWorld);
+const startDir = START_DIR_LOCAL.clone().transformDirection(trackNode.matrixWorld); startDir.y = 0; startDir.normalize();
+
+// ---------- car ----------
+const car = new THREE.Group();
+const carModel = carGltf.scene;
+car.add(carModel);
+scene.add(car);
+
+// The glass materials lost their transparency in the GLB export: make them see-through again
+carModel.traverse(o => {
+  if (!o.isMesh) return;
+  const n = (o.material.name || '').toUpperCase();
+  if (n.includes('WINDOW') && !n.includes('NET') || n.includes('GLASS')) {
+    const m = o.material;
+    m.transparent = true; m.opacity = 0.18; m.depthWrite = false;
+    if (m.specularColor) m.specularColor.setRGB(1, 1, 1);
+    m.specularIntensity = 0.5;
+    m.color.setRGB(0.85, 0.9, 1);
+    o.renderOrder = 2;
+  }
+});
+
+// steering wheel meshes -> pivot so we can rotate the real wheel in the cockpit
+const swMeshes = [];
+carModel.traverse(o => {
+  if (o.isMesh) {
+    const n = (o.material.name || '').toUpperCase();
+    if (n.startsWith('AUDI_90_SW')) swMeshes.push(o);
+  }
+});
+let swPivot = null;
+const rim = swMeshes.find(m => m.material.name.toUpperCase().includes('ALCANTARA'));
+if (rim) {
+  rim.geometry.computeBoundingBox();
+  const c = rim.geometry.boundingBox.getCenter(new THREE.Vector3());
+  swPivot = new THREE.Group(); swPivot.position.copy(c); carModel.add(swPivot);
+  for (const m of swMeshes) { m.parent.remove(m); m.position.sub(c); swPivot.add(m); }
+}
+
+// ---------- raycasting helpers ----------
+const ray = new THREE.Raycaster(); ray.firstHitOnly = true;
+const DOWN = new THREE.Vector3(0, -1, 0);
+function groundAt(x, z, fromY) {
+  ray.set(new THREE.Vector3(x, fromY, z), DOWN); ray.far = 60;
+  const h = ray.intersectObjects(groundMeshes, false)[0];
+  if (!h) return null;
+  const n = h.face.normal.clone().transformDirection(h.object.matrixWorld);
+  if (n.y < 0) n.negate();
+  return { y: h.point.y, normal: n, road: isRoad(h.object) };
+}
+function wallHit(origin, dir, dist) {
+  ray.set(origin, dir); ray.far = dist;
+  return ray.intersectObjects(wallMeshes, false)[0];
+}
+
+// ---------- vehicle state ----------
+const S = { pos: new THREE.Vector3(), yaw: 0, v: 0, steer: 0, up: new THREE.Vector3(0, 1, 0), road: true };
+function resetCar(atStart = true) {
+  if (atStart) {
+    S.pos.copy(startPos).addScaledVector(startDir, -25);
+    S.yaw = Math.atan2(startDir.x, startDir.z);
+  }
+  const g = groundAt(S.pos.x, S.pos.z, S.pos.y + 30);
+  if (g) S.pos.y = g.y;
+  S.v = 0; S.up.set(0, 1, 0);
+}
+resetCar();
+
+// ---------- input: keyboard ----------
+const keys = {};
+let autoGas = false, camMode = 0;
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'KeyC') camMode = (camMode + 1) % 3;
+  if (e.code === 'KeyR') resetCar();
+  if (e.code === 'KeyG') autoGas = !autoGas;
+  if (e.code === 'KeyX') toggleGear();
+  if (e.code === 'KeyM') { SND.on = !SND.on; flash(SND.on ? 'Sound on' : 'Sound off'); }
+  if (SND.ctx && SND.ctx.state === 'suspended') SND.ctx.resume();
+});
+addEventListener('keyup', e => keys[e.code] = false);
+
+// ---------- input: hands ----------
+const video = document.getElementById('video');
+const overlay = document.getElementById('overlay'), octx = overlay.getContext('2d');
+const statusEl = document.getElementById('status');
+const H = { wheelAngle: 0, target: 0, grip: 0, hands: 0, center: { x: 0.5, y: 0.6 }, lastSeen: -1e9, vSign: false, vSince: 0, vUsed: false };
+let flashMsg = '', flashUntil = 0;
+function flash(m) { flashMsg = m; flashUntil = performance.now() + 1800; }
+let gear = 1;   // 1 = Drive, -1 = Reverse
+const gearEl = document.getElementById('gear');
+function toggleGear() {
+  if (Math.abs(S.v) > 2) { flash('Stop the car first, then ✌️ to change gear'); return; }
+  gear = -gear;
+  gearEl.textContent = gear > 0 ? 'D' : 'R';
+  gearEl.className = gear > 0 ? '' : 'r';
+  flash(gear > 0 ? 'Gear: DRIVE' : 'Gear: REVERSE');
+  beep(gear > 0 ? 880 : 440);
+}
+function isVSign(lm) {   // index + middle straight, ring + pinky curled
+  const r = (tip, mcp) => d2(lm[tip], lm[0]) / Math.max(1e-4, d2(lm[mcp], lm[0]));
+  return r(8, 5) > 1.55 && r(12, 9) > 1.55 && r(16, 13) < 1.45 && r(20, 17) < 1.45;
+}
+let landmarker = null;
+
+async function initHands() {
+  const fileset = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+  landmarker = await GestureRecognizer.createFromOptions(fileset, {
+    baseOptions: {
+      modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task',
+      delegate: 'GPU'
+    },
+    runningMode: 'VIDEO', numHands: 2,
+    minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5
+  });
+  const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: 'user' } });
+  video.srcObject = stream; await video.play();
+  overlay.width = video.videoWidth; overlay.height = video.videoHeight;
+}
+
+const d2 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+function gripOf(lm) {
+  // 0 = open hand, 1 = fist. Compare fingertip distance to wrist against knuckle distance.
+  let s = 0;
+  for (const [tip, mcp] of [[8, 5], [12, 9], [16, 13], [20, 17]]) {
+    const r = d2(lm[tip], lm[0]) / Math.max(1e-4, d2(lm[mcp], lm[0]));
+    s += THREE.MathUtils.clamp((1.9 - r) / 0.9, 0, 1);   // r≈2 open, r≈1 curled
+  }
+  return s / 4;
+}
+function palm(lm) {   // mirrored so it matches what the player sees
+  const ids = [0, 5, 9, 13, 17]; let x = 0, y = 0;
+  for (const i of ids) { x += lm[i].x; y += lm[i].y; }
+  return { x: 1 - x / ids.length, y: y / ids.length };
+}
+
+let lastVideoTime = -1;
+function updateHands(now) {
+  if (!landmarker || video.readyState < 2 || video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  const res = landmarker.recognizeForVideo(video, now);
+  const hands = res.landmarks || [];
+  octx.clearRect(0, 0, overlay.width, overlay.height);
+  for (const lm of hands) {
+    octx.fillStyle = '#ffd54a';
+    for (const p of lm) { octx.beginPath(); octx.arc(p.x * overlay.width, p.y * overlay.height, 3, 0, 7); octx.fill(); }
+  }
+  H.hands = hands.length;
+  if (hands.length === 0) return;
+  H.lastSeen = now;
+  const ps = hands.map(palm).sort((a, b) => a.x - b.x);   // [left hand, right hand] from the player's view
+  H.grip = hands.reduce((s, lm) => s + gripOf(lm), 0) / hands.length;
+  // V-sign held for 0.6 s toggles Drive/Reverse (must drop the sign before it can toggle again)
+  // MediaPipe's built-in "Victory" gesture, with my finger check as a backup
+  const names = (res.gestures || []).map(g => g[0] ? g[0].categoryName : 'None');
+  const v = (res.gestures || []).some(g => g[0] && g[0].categoryName === 'Victory' && g[0].score > 0.4) || hands.some(isVSign);
+  H.gestureText = v ? '✌️ V-sign' : names.join(' + ');
+  if (v && !H.vSign) H.vSince = now;
+  if (!v) H.vUsed = false;
+  H.vSign = v;
+  if (v && !H.vUsed && now - H.vSince > 400) { H.vUsed = true; toggleGear(); }
+
+  let ang;
+  if (ps.length >= 2) {
+    const [L, R] = ps;
+    ang = Math.atan2(R.y - L.y, R.x - L.x);               // + when right hand goes down = turning right
+    H.center.x += ((L.x + R.x) / 2 - H.center.x) * 0.3;
+    H.center.y += ((L.y + R.y) / 2 - H.center.y) * 0.3;
+  } else {
+    // one hand: angle around the last known wheel centre
+    const p = ps[0], dx = p.x - H.center.x, dy = p.y - H.center.y;
+    ang = dx >= 0 ? Math.atan2(dy, dx) : Math.atan2(-dy, -dx);
+  }
+  // draw line between the hands
+  if (ps.length >= 2) {
+    octx.strokeStyle = '#3ddc84'; octx.lineWidth = 4; octx.beginPath();
+    octx.moveTo((1 - ps[0].x) * overlay.width, ps[0].y * overlay.height);
+    octx.lineTo((1 - ps[1].x) * overlay.width, ps[1].y * overlay.height); octx.stroke();
+  }
+  H.target = ang;
+}
+
+document.getElementById('startBtn').onclick = async () => {
+  document.getElementById('startBtn').disabled = true;
+  loadTxt.textContent = 'Starting camera & hand tracking…';
+  initAudio();
+  try { await initHands(); }
+  catch (err) { console.error(err); statusEl.textContent = 'Camera / hand tracking failed — keyboard only (' + err.message + ')'; }
+  document.getElementById('loader').style.display = 'none';
+  running = true;
+};
+loadTxt.textContent = 'Ready.';
+document.getElementById('startBtn').style.display = 'block';
+
+// ---------- HUD ----------
+const wheelCv = document.getElementById('wheel'), wctx = wheelCv.getContext('2d');
+function drawWheel(a) {
+  const c = 150; wctx.clearRect(0, 0, 300, 300);
+  wctx.save(); wctx.translate(c, c); wctx.rotate(a);
+  wctx.lineWidth = 26; wctx.strokeStyle = '#1b1b1b'; wctx.beginPath(); wctx.arc(0, 0, 120, 0, 7); wctx.stroke();
+  wctx.lineWidth = 18; wctx.strokeStyle = '#3a3a3a'; wctx.beginPath(); wctx.arc(0, 0, 120, 0, 7); wctx.stroke();
+  wctx.fillStyle = '#2a2a2a';
+  wctx.fillRect(-110, -14, 220, 28); wctx.fillRect(-14, 0, 28, 110);
+  wctx.beginPath(); wctx.arc(0, 0, 38, 0, 7); wctx.fill();
+  wctx.fillStyle = '#ffd54a'; wctx.fillRect(-6, -134, 12, 28);    // top marker
+  wctx.restore();
+}
+const speedEl = document.getElementById('speed');
+const gasEl = document.querySelector('#gas i'), brkEl = document.querySelector('#brk i');
+const lapNowEl = document.getElementById('lapNow'), lapBestEl = document.getElementById('lapBest');
+const fmt = t => { const m = Math.floor(t / 60), s = t - m * 60; return `${m}:${s.toFixed(3).padStart(6, '0')}`; };
+
+// ---------- sound (all generated live with Web Audio, no files) ----------
+const SND = { ctx: null, on: true };
+function noiseBuffer(ctx, secs = 2) {
+  const b = ctx.createBuffer(1, ctx.sampleRate * secs, ctx.sampleRate), d = b.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  return b;
+}
+function noiseSource(ctx) { const n = ctx.createBufferSource(); n.buffer = noiseBuffer(ctx); n.loop = true; n.start(); return n; }
+function initAudio() {
+  if (SND.ctx) return;
+  const ctx = SND.ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const master = SND.master = ctx.createGain(); master.gain.value = 0.7;
+  const comp = ctx.createDynamicsCompressor(); master.connect(comp).connect(ctx.destination);
+
+  // engine: two detuned saws + a sub square, through distortion and a throttle-controlled filter
+  const shaper = ctx.createWaveShaper(); const curve = new Float32Array(1024);
+  for (let i = 0; i < 1024; i++) { const x = i / 512 - 1; curve[i] = Math.tanh(x * 2.5); }
+  shaper.curve = curve;
+  const eFilter = SND.eFilter = ctx.createBiquadFilter(); eFilter.type = 'lowpass'; eFilter.Q.value = 4;
+  const eGain = SND.eGain = ctx.createGain(); eGain.gain.value = 0;
+  SND.osc = [['sawtooth', 1, 0], ['sawtooth', 1, 7], ['square', 0.5, 0]].map(([type, mul, det]) => {
+    const o = ctx.createOscillator(); o.type = type; o.detune.value = det; o.start();
+    const g = ctx.createGain(); g.gain.value = type === 'square' ? 0.5 : 0.35;
+    o.connect(g).connect(shaper); return { o, mul };
+  });
+  shaper.connect(eFilter).connect(eGain).connect(master);
+
+  // tyre squeal
+  const sq = ctx.createBiquadFilter(); sq.type = 'bandpass'; sq.frequency.value = 1400; sq.Q.value = 6;
+  SND.sqGain = ctx.createGain(); SND.sqGain.gain.value = 0;
+  noiseSource(ctx).connect(sq).connect(SND.sqGain).connect(master);
+  // grass / gravel rumble
+  const rb = ctx.createBiquadFilter(); rb.type = 'lowpass'; rb.frequency.value = 180;
+  SND.rbGain = ctx.createGain(); SND.rbGain.gain.value = 0;
+  noiseSource(ctx).connect(rb).connect(SND.rbGain).connect(master);
+  // wind / road noise
+  const wd = SND.wdFilter = ctx.createBiquadFilter(); wd.type = 'lowpass'; wd.frequency.value = 600;
+  SND.wdGain = ctx.createGain(); SND.wdGain.gain.value = 0;
+  noiseSource(ctx).connect(wd).connect(SND.wdGain).connect(master);
+}
+const sndState = { rpm: 900, gearIdx: 1, lastCrash: 0 };
+const GEAR_TOP = [0, 17, 28, 39, 50, 62, 80];   // top speed (m/s) of gears 1..6
+function updateAudio(dt, throttle, brake, now) {
+  if (!SND.ctx) return;
+  const t = SND.ctx.currentTime, v = Math.abs(S.v);
+  // pick a gear from speed (with a little hysteresis) and work out rpm
+  let g = sndState.gearIdx;
+  while (g < 6 && v > GEAR_TOP[g] * 0.97) g++;
+  while (g > 1 && v < GEAR_TOP[g - 1] * 0.85) g--;
+  sndState.gearIdx = g;
+  const lo = g === 1 ? 0 : GEAR_TOP[g - 1] * 0.75, hi = GEAR_TOP[g];
+  let target = 2200 + THREE.MathUtils.clamp((v - lo) / (hi - lo), 0, 1) * 5800;
+  if (v < 2) target = 900 + throttle * 5000;            // revving while standing still
+  sndState.rpm += (target - sndState.rpm) * Math.min(1, dt * (target > sndState.rpm ? 6 : 10));
+  const f = sndState.rpm / 30;                             // 4-cylinder firing frequency
+  for (const { o, mul } of SND.osc) o.frequency.setTargetAtTime(f * mul, t, 0.02);
+  SND.eFilter.frequency.setTargetAtTime(300 + throttle * 2200 + sndState.rpm * 0.15, t, 0.05);
+  SND.eGain.gain.setTargetAtTime(SND.on ? 0.12 + throttle * 0.22 : 0, t, 0.05);
+  // squeal: hard cornering or hard braking at speed (only on tarmac)
+  const lateral = v * v * Math.abs(Math.tan(S.steer)) / WHEELBASE;   // ≈ sideways g-force in m/s²
+  let squeal = Math.max(0, (lateral - 9) / 10) + (brake > 0.6 && v > 12 ? 0.6 : 0);
+  if (!S.road) squeal = 0;
+  SND.sqGain.gain.setTargetAtTime(SND.on ? Math.min(0.35, squeal * 0.3) : 0, t, 0.06);
+  SND.rbGain.gain.setTargetAtTime(SND.on && !S.road ? Math.min(0.9, v / 15) : 0, t, 0.08);
+  SND.wdGain.gain.setTargetAtTime(SND.on ? Math.min(0.25, v * v / 15000) : 0, t, 0.1);
+  SND.wdFilter.frequency.setTargetAtTime(400 + v * 20, t, 0.1);
+}
+function crashSound(strength) {
+  if (!SND.ctx || !SND.on) return;
+  const now = performance.now(); if (now - sndState.lastCrash < 300) return; sndState.lastCrash = now;
+  const ctx = SND.ctx, t = ctx.currentTime, vol = Math.min(1, strength / 25);
+  const n = ctx.createBufferSource(); n.buffer = noiseBuffer(ctx, 0.5);
+  const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 900;
+  const g = ctx.createGain(); g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
+  n.connect(lp).connect(g).connect(SND.master); n.start(t); n.stop(t + 0.5);
+  const o = ctx.createOscillator(); o.frequency.setValueAtTime(90, t); o.frequency.exponentialRampToValueAtTime(35, t + 0.3);
+  const og = ctx.createGain(); og.gain.setValueAtTime(vol * 0.9, t); og.gain.exponentialRampToValueAtTime(0.001, t + 0.35);
+  o.connect(og).connect(SND.master); o.start(t); o.stop(t + 0.4);
+}
+function beep(freq) {
+  if (!SND.ctx || !SND.on) return;
+  const ctx = SND.ctx, t = ctx.currentTime, o = ctx.createOscillator(), g = ctx.createGain();
+  o.type = 'square'; o.frequency.value = freq;
+  g.gain.setValueAtTime(0.12, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.15);
+  o.connect(g).connect(SND.master); o.start(t); o.stop(t + 0.16);
+}
+
+// ---------- physics ----------
+const WHEELBASE = 2.6, VMAX = 75;   // 75 m/s = 270 km/h
+let lapStart = null, best = null, prevSide = null;
+const tmp = new THREE.Vector3(), fwd = new THREE.Vector3();
+
+function step(dt, now) {
+  // ---- controls ----
+  const handsLive = now - H.lastSeen < 400;
+  let steerIn = 0, throttle = 0, brake = 0;
+  if (handsLive) {
+    H.wheelAngle += (H.target - H.wheelAngle) * Math.min(1, dt * 14);
+    steerIn = THREE.MathUtils.clamp(H.wheelAngle / (Math.PI / 2), -1, 1);   // 90° of wheel = full lock
+    if (H.grip > 0.55) throttle = THREE.MathUtils.clamp((H.grip - 0.55) / 0.3, 0, 1);
+    else if (H.grip < 0.3) brake = THREE.MathUtils.clamp((0.3 - H.grip) / 0.25, 0, 1);
+    const holdPct = H.vSign && !H.vUsed ? Math.min(100, (now - H.vSince) / 4) : 0;
+    statusEl.textContent = now < flashUntil ? flashMsg
+      : holdPct > 0 ? `✌️ Hold to switch gear… ${holdPct.toFixed(0)}%`
+      : (H.hands >= 2 ? (throttle > 0 ? '✊ Gas' : brake > 0 ? '🖐 Brake' : 'Coasting') : 'One hand — use both for best control')
+        + '  ·  sees: ' + (H.gestureText || '—');
+  } else {
+    H.wheelAngle *= Math.max(0, 1 - dt * 4);
+    statusEl.textContent = now < flashUntil ? flashMsg : landmarker ? 'No hands seen — hold them up to the camera' : 'Keyboard mode';
+  }
+  if (keys.ArrowLeft || keys.KeyA) steerIn = -1;
+  if (keys.ArrowRight || keys.KeyD) steerIn = 1;
+  if (keys.ArrowUp || keys.KeyW || autoGas) throttle = 1;
+  const reverseKey = keys.ArrowDown || keys.KeyS;
+  if (reverseKey) brake = 1;
+  if (!handsLive && !(keys.ArrowLeft || keys.KeyA || keys.ArrowRight || keys.KeyD)) steerIn = 0;
+  if (!handsLive && (keys.ArrowLeft || keys.KeyA || keys.ArrowRight || keys.KeyD)) H.wheelAngle = steerIn * Math.PI / 2;
+
+  // ---- longitudinal ----
+  const offroad = !S.road;
+  const vmax = offroad ? 22 : VMAX;
+  let a = gear > 0
+    ? throttle * 9 * Math.max(0, 1 - Math.abs(S.v) / vmax)
+    : -throttle * 5 * Math.max(0, 1 - Math.abs(S.v) / 12);     // reverse: up to ~43 km/h
+  if (gear > 0 && S.v < -0.5 && throttle > 0) a += 10 * throttle;   // gas while rolling back = stop first
+  if (gear < 0 && S.v > 0.5 && throttle > 0) a -= 10 * throttle;
+  if (brake > 0) {
+    if (reverseKey && gear > 0 && S.v <= 0.5) a = -5 * (S.v > -12 ? 1 : 0);   // hold ↓ when stopped = reverse
+    else a -= Math.sign(S.v) * Math.min(Math.abs(S.v) / dt, 16 * brake);
+  }
+  a -= S.v * Math.abs(S.v) * 0.0008 + S.v * (offroad ? 0.9 : 0.04);
+  S.v += a * dt;
+  S.throttle = throttle; S.brake = brake;
+
+  // ---- steering (bicycle model) ----
+  const maxSteer = 0.55 / (1 + Math.abs(S.v) / 25);
+  S.steer += (steerIn * maxSteer - S.steer) * Math.min(1, dt * 10);
+  const grip = offroad ? 0.6 : 1;
+  S.yaw -= (S.v / WHEELBASE) * Math.tan(S.steer) * grip * dt;
+
+  // ---- move + collide ----
+  fwd.set(Math.sin(S.yaw), 0, Math.cos(S.yaw));
+  const move = S.v * dt;
+  const dirMove = fwd.clone().multiplyScalar(Math.sign(move) || 1);
+  const origin = tmp.copy(S.pos).addScaledVector(S.up, 0.6);
+  const hit = Math.abs(move) > 1e-4 && wallHit(origin, dirMove, Math.abs(move) + 2.3);
+  if (hit) {
+    if (Math.abs(S.v) > 3) crashSound(Math.abs(S.v));
+    // slide along the wall
+    const n = hit.face.normal.clone().transformDirection(hit.object.matrixWorld); n.y = 0; n.normalize();
+    const vel = fwd.clone().multiplyScalar(S.v);
+    const into = vel.dot(n); vel.addScaledVector(n, -into);
+    const along = vel.length();
+    if (along > 1 && Math.abs(into) < Math.abs(S.v) * 0.85) {
+      S.yaw = Math.atan2(vel.x * Math.sign(S.v), vel.z * Math.sign(S.v));
+      S.v = Math.sign(S.v) * along * 0.85;
+    } else S.v *= -0.25;
+  } else {
+    const nx = S.pos.x + fwd.x * move, nz = S.pos.z + fwd.z * move;
+    const g = groundAt(nx, nz, S.pos.y + 4);
+    if (g && g.y - S.pos.y < 1.2) {
+      S.pos.x = nx; S.pos.z = nz;
+      S.pos.y += (g.y - S.pos.y) * Math.min(1, dt * 20);
+      S.up.lerp(g.normal, Math.min(1, dt * 8)).normalize();
+      S.road = g.road;
+    } else if (!g) { S.pos.x = nx; S.pos.z = nz; }
+    else { if (Math.abs(S.v) > 3) crashSound(Math.abs(S.v)); S.v *= -0.25; }   // too steep: treat as a wall
+  }
+
+  // ---- place car ----
+  const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), S.up);
+  const qy = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), S.yaw);
+  car.quaternion.copy(q.multiply(qy));
+  car.position.copy(S.pos);
+  if (swPivot) swPivot.rotation.z = H.wheelAngle;
+
+  // ---- lap timing: crossing the start line plane ----
+  const rel = tmp.copy(S.pos).sub(startPos);
+  const side = Math.sign(rel.dot(startDir));
+  if (prevSide !== null && side > 0 && prevSide < 0 && rel.length() < 40) {
+    if (lapStart !== null) {
+      const t = (now - lapStart) / 1000;
+      if (best === null || t < best) best = t;
+      lapBestEl.textContent = 'Best ' + fmt(best);
+    }
+    lapStart = now;
+  }
+  prevSide = side;
+  lapNowEl.textContent = lapStart === null ? 'Cross the line' : fmt((now - lapStart) / 1000);
+
+  // ---- HUD ----
+  speedEl.firstChild.nodeValue = Math.round(Math.abs(S.v) * 3.6);
+  gasEl.style.height = throttle * 100 + '%';
+  brkEl.style.height = brake * 100 + '%';
+  drawWheel(H.wheelAngle);
+}
+
+// ---------- camera ----------
+const camPos = new THREE.Vector3(), camLook = new THREE.Vector3();
+function updateCamera(dt) {
+  if (camMode === 1) {   // cockpit
+    const eye = new THREE.Vector3(0.37, 1.08, -0.25).applyMatrix4(car.matrixWorld);
+    const look = new THREE.Vector3(0.37, 1.0, 10).applyMatrix4(car.matrixWorld);
+    camera.position.copy(eye); camera.lookAt(look); camera.fov = 70;
+  } else {
+    const dist = camMode === 0 ? 7 : 13, h = camMode === 0 ? 2.4 : 4.5;
+    const want = new THREE.Vector3(-Math.sin(S.yaw) * dist, h, -Math.cos(S.yaw) * dist).add(S.pos);
+    camPos.lerp(want, Math.min(1, dt * 6));
+    camLook.copy(S.pos).add(new THREE.Vector3(0, 1.1, 0));
+    camera.position.copy(camPos); camera.lookAt(camLook); camera.fov = 65 + Math.abs(S.v) * 0.12;
+  }
+  camera.updateProjectionMatrix();
+}
+camPos.copy(S.pos).add(new THREE.Vector3(-startDir.x * 7, 2.4, -startDir.z * 7));
+
+// ---------- loop ----------
+let running = false, last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (running) {
+    updateHands(now);
+    const sub = 3;
+    for (let i = 0; i < sub; i++) step(dt / sub, now);
+    updateAudio(dt, S.throttle || 0, S.brake || 0, now);
+  }
+  car.updateMatrixWorld(true);
+  updateCamera(dt);
+  renderer.render(scene, camera);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
