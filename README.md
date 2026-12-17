@@ -1,5 +1,7 @@
 # Hand Steering Racer
 
+▶️ **Play it here: https://asil-eng.github.io/hand-steering-racer/**
+
 Drive an Audi 90 GTO around Magny-Cours by turning an imaginary steering wheel with your hands in front of your webcam (MediaPipe hand tracking + Three.js).
 
 ## Run
