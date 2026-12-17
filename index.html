@@ -23,6 +23,9 @@
   #info b{color:#ffd54a}
   #laps{position:fixed;right:20px;top:16px;text-align:right;font-variant-numeric:tabular-nums;text-shadow:0 1px 4px #000}
   #laps .t{font-size:32px;font-weight:700}
+  #sens{position:fixed;left:20px;bottom:185px;background:rgba(0,0,0,.5);padding:10px 14px;border-radius:10px;font-size:14px;display:flex;align-items:center;gap:10px;z-index:5}
+  #sens input{width:170px;accent-color:#ffd54a}
+  #sens button{background:#333;color:#fff;border:0;border-radius:6px;padding:4px 8px;cursor:pointer}
   #status{position:fixed;left:50%;top:16px;transform:translateX(-50%);background:rgba(0,0,0,.55);padding:6px 14px;border-radius:20px;font-size:14px}
   #loader{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#0b0e14;z-index:10;gap:14px}
   #loader .p{width:320px;height:8px;background:#222;border-radius:4px;overflow:hidden}
@@ -51,9 +54,15 @@
   <b>Hold an imaginary steering wheel</b> with both hands in front of the camera and turn it.<br>
   ✊ Make fists (grip the wheel) = <b>accelerate</b> · 🖐 Open hands = <b>brake</b><br>
   ✌️ Show a V-sign (peace sign) when stopped = switch <b>Drive ⇄ Reverse</b><br>
-  Keys: X switch D/R · M mute · ↑/W gas · ↓/S brake/reverse · ←/→ steer · C camera · R reset · G auto-gas
+  Keys: X switch D/R · M mute · ↑/W gas · ↓/S brake/reverse · ←/→ steer · C camera · R reset · G auto-gas · [ / ] sensitivity
 </div>
 <div id="status">Waiting for hands…</div>
+<div id="sens">
+  <span>Steering sensitivity</span>
+  <input id="sensSlider" type="range" min="0.3" max="3" step="0.05" value="1">
+  <b id="sensVal">1.00×</b>
+  <button id="sensReset" title="Back to default">Reset</button>
+</div>
 <div id="laps"><div class="t" id="lapNow">0:00.000</div><div id="lapBest">Best —</div></div>
 
 <div id="hud">
@@ -229,6 +238,22 @@ const video = document.getElementById('video');
 const overlay = document.getElementById('overlay'), octx = overlay.getContext('2d');
 const statusEl = document.getElementById('status');
 const H = { wheelAngle: 0, target: 0, grip: 0, hands: 0, center: { x: 0.5, y: 0.6 }, lastSeen: -1e9, vSign: false, vSince: 0, vUsed: false };
+// ---------- steering sensitivity (1× = original feel; saved between visits) ----------
+const sensSlider = document.getElementById('sensSlider'), sensVal = document.getElementById('sensVal');
+let steerSens = 1;
+function setSens(v) {
+  steerSens = THREE.MathUtils.clamp(Math.round(v * 20) / 20, 0.3, 3);
+  sensSlider.value = steerSens; sensVal.textContent = steerSens.toFixed(2) + '×';
+  try { localStorage.setItem('steerSens', steerSens); } catch (e) {}
+}
+setSens(parseFloat(localStorage.getItem('steerSens')) || 1);
+sensSlider.addEventListener('input', () => setSens(parseFloat(sensSlider.value)));
+sensSlider.addEventListener('keydown', e => e.stopPropagation());   // arrow keys on the slider shouldn't drive the car
+document.getElementById('sensReset').onclick = () => setSens(1);
+addEventListener('keydown', e => {
+  if (e.code === 'BracketLeft') { setSens(steerSens - 0.1); flash('Steering sensitivity ' + steerSens.toFixed(2) + '×'); }
+  if (e.code === 'BracketRight') { setSens(steerSens + 0.1); flash('Steering sensitivity ' + steerSens.toFixed(2) + '×'); }
+});
 let flashMsg = '', flashUntil = 0;
 function flash(m) { flashMsg = m; flashUntil = performance.now() + 1800; }
 let gear = 1;   // 1 = Drive, -1 = Reverse
@@ -452,7 +477,7 @@ function step(dt, now) {
   let steerIn = 0, throttle = 0, brake = 0;
   if (handsLive) {
     H.wheelAngle += (H.target - H.wheelAngle) * Math.min(1, dt * 14);
-    steerIn = THREE.MathUtils.clamp(H.wheelAngle / (Math.PI / 2), -1, 1);   // 90° of wheel = full lock
+    steerIn = THREE.MathUtils.clamp(H.wheelAngle / (Math.PI / 2) * steerSens, -1, 1);   // at 1×: 90° of wheel = full lock
     if (H.grip > 0.55) throttle = THREE.MathUtils.clamp((H.grip - 0.55) / 0.3, 0, 1);
     else if (H.grip < 0.3) brake = THREE.MathUtils.clamp((0.3 - H.grip) / 0.25, 0, 1);
     const holdPct = H.vSign && !H.vUsed ? Math.min(100, (now - H.vSince) / 4) : 0;
